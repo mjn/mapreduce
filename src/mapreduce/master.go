@@ -7,6 +7,7 @@ import (
 	"net/rpc"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,91 +16,67 @@ type Master struct {
 	nReduce    int
 	nextTaskID int
 
-	tasks    map[int]*Task // All tasks indexed by their ID
-	pending  []int         // Task IDs waiting to be assigned
-	running  map[int]int64 // Task ID -> start time for running tasks
-	finished []int         // Task IDs that have completed
+	tasks   map[int]*Task // All tasks indexed by their ID
+	pending chan int      // Channel of task IDs waiting to be assigned (lock-free)
+	running map[int]int64 // Task ID -> start time for running tasks
+	finished []int        // Task IDs that have completed
+
+	// Phase tracking
+	nMapTotal       int        // Total number of map tasks
+	nMapCompleted   int        // Number of map tasks completed
+	reduceTaskIDs   []int      // Reduce task IDs to enqueue after maps complete
+	mapsInProgress  atomic.Bool // True if any map tasks are pending or running
 }
 
 func (m *Master) GetTask(args *GetTaskArgs, reply *GetTaskReply) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Check if any map tasks are still in progress
-	mapsInProgress := m.hasTasksOfType(MapTask)
-
-	// Find the next available task to assign
-	var taskToAssign *Task
-	var taskIndex int = -1
-
-	for i, taskID := range m.pending {
+	// Try to get a task from the pending channel (non-blocking)
+	select {
+	case taskID := <-m.pending:
+		// Got a task from channel, assign it
+		m.mu.Lock()
 		task := m.tasks[taskID]
-		// Only assign reduce tasks if all map tasks are complete
-		if task.Type == ReduceTask && mapsInProgress {
-			continue
-		}
-		taskToAssign = task
-		taskIndex = i
-		break
-	}
 
-	if taskToAssign == nil {
+		// Mark as running
+		now := time.Now().UnixNano()
+		m.running[taskID] = now
+		task.MarkRunning(now)
+
+		m.mu.Unlock()
+
+		// Populate reply (no lock needed for read-only task fields)
+		reply.Type = task.Type
+		reply.TaskID = task.ID
+		reply.NReduce = m.nReduce
+
+		if task.Type == MapTask {
+			reply.Input = task.Input
+			reply.Partition = 0
+			slog.Debug("assigned map task", "input", task.Input, "taskID", task.ID)
+		} else {
+			reply.Input = ""
+			reply.Partition = task.Partition
+			slog.Debug("assigned reduce task", "partition", task.Partition, "taskID", task.ID)
+		}
+
+		return nil
+
+	default:
+		// No tasks available in channel
 		reply.Type = NoTask
 		return nil
 	}
-
-	// Remove from pending queue
-	m.pending = append(m.pending[:taskIndex], m.pending[taskIndex+1:]...)
-
-	// Mark as running
-	now := time.Now().UnixNano()
-	m.running[taskToAssign.ID] = now
-	taskToAssign.MarkRunning(now)
-
-	// Populate reply
-	reply.Type = taskToAssign.Type
-	reply.TaskID = taskToAssign.ID
-	reply.NReduce = m.nReduce
-
-	if taskToAssign.Type == MapTask {
-		reply.Input = taskToAssign.Input
-		reply.Partition = 0
-		slog.Debug("assigned map task", "input", taskToAssign.Input, "taskID", taskToAssign.ID)
-	} else {
-		reply.Input = ""
-		reply.Partition = taskToAssign.Partition
-		slog.Debug("assigned reduce task", "partition", taskToAssign.Partition, "taskID", taskToAssign.ID)
-	}
-
-	return nil
 }
 
-// hasTasksOfType returns true if there are any pending or running tasks of the given type.
-func (m *Master) hasTasksOfType(taskType TaskType) bool {
-	// Check pending tasks
-	for _, taskID := range m.pending {
-		if m.tasks[taskID].Type == taskType {
-			return true
-		}
-	}
-	// Check running tasks
-	for taskID := range m.running {
-		if m.tasks[taskID].Type == taskType {
-			return true
-		}
-	}
-	return false
-}
 
 func (m *Master) FinishedTask(args *FinishedTaskArgs, reply *FinishedTaskReply) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	taskID := args.TaskID
 
 	// Check if task is in running state
 	if _, exists := m.running[taskID]; !exists {
 		// Task not running (might have been cancelled/timed out)
+		m.mu.Unlock()
 		return nil
 	}
 
@@ -114,10 +91,25 @@ func (m *Master) FinishedTask(args *FinishedTaskArgs, reply *FinishedTaskReply) 
 	// Log completion
 	if task.Type == MapTask {
 		slog.Debug("map task completed", "input", task.Input, "taskID", taskID)
+		m.nMapCompleted++
+
+		// If all map tasks are complete and reduce tasks haven't been enqueued yet, enqueue them
+		if m.nMapCompleted == m.nMapTotal && m.mapsInProgress.Load() {
+			slog.Debug("all map tasks completed, enqueueing reduce tasks", "count", len(m.reduceTaskIDs))
+			m.mapsInProgress.Store(false)
+			m.mu.Unlock()
+
+			// Enqueue reduce tasks outside the lock
+			for _, reduceTaskID := range m.reduceTaskIDs {
+				m.pending <- reduceTaskID
+			}
+			return nil
+		}
 	} else {
 		slog.Debug("reduce task completed", "partition", task.Partition, "taskID", taskID, "output", args.Output)
 	}
 
+	m.mu.Unlock()
 	return nil
 }
 
@@ -138,6 +130,8 @@ func (m *Master) server() {
 // the timeout duration and moves them back to pending for retry.
 // Must be called with m.mu held.
 func (m *Master) checkTaskTimeouts(now int64, timeout time.Duration) {
+	timedOutTasks := []int{}
+
 	for taskID, startTime := range m.running {
 		elapsed := time.Duration(now - startTime)
 		if elapsed > timeout {
@@ -152,11 +146,21 @@ func (m *Master) checkTaskTimeouts(now int64, timeout time.Duration) {
 					"partition", task.Partition, "elapsed", elapsed, "taskID", taskID)
 			}
 
-			// Move task back to pending for retry
-			m.pending = append(m.pending, taskID)
+			// Remove from running and mark for re-enqueue
 			delete(m.running, taskID)
 			task.MarkPending()
+			timedOutTasks = append(timedOutTasks, taskID)
 		}
+	}
+
+	// Re-enqueue timed out tasks to the channel (must be done outside m.mu lock)
+	// We'll temporarily release the lock for this
+	if len(timedOutTasks) > 0 {
+		m.mu.Unlock()
+		for _, taskID := range timedOutTasks {
+			m.pending <- taskID
+		}
+		m.mu.Lock()
 	}
 }
 
@@ -177,29 +181,38 @@ func (m *Master) Done() bool {
 }
 
 func MakeMaster(files []string, nReduce int) *Master {
+	totalTasks := len(files) + nReduce
+
 	m := Master{
-		nReduce:  nReduce,
-		tasks:    make(map[int]*Task),
-		pending:  []int{},
-		running:  make(map[int]int64),
-		finished: []int{},
+		nReduce:       nReduce,
+		tasks:         make(map[int]*Task),
+		pending:       make(chan int, totalTasks),
+		running:       make(map[int]int64),
+		finished:      []int{},
+		nMapTotal:     len(files),
+		nMapCompleted: 0,
+		reduceTaskIDs: []int{},
 	}
+
+	// Initially true since we have map tasks
+	m.mapsInProgress.Store(true)
 
 	taskID := 0
 
-	// Create map tasks for each input file
+	// Create and enqueue map tasks
 	for _, file := range files {
 		task := NewMapTask(taskID, file)
 		m.tasks[taskID] = task
-		m.pending = append(m.pending, taskID)
+		m.pending <- taskID
 		taskID++
 	}
 
-	// Create reduce tasks for each partition
+	// Create reduce tasks but don't enqueue them yet
+	// They will be enqueued when all map tasks complete
 	for partition := 0; partition < nReduce; partition++ {
 		task := NewReduceTask(taskID, partition)
 		m.tasks[taskID] = task
-		m.pending = append(m.pending, taskID)
+		m.reduceTaskIDs = append(m.reduceTaskIDs, taskID)
 		taskID++
 	}
 
