@@ -26,6 +26,33 @@ func ihash(key string) int {
 	return int(h.Sum32() & 0x7fffffff)
 }
 
+// File naming utilities for MapReduce intermediate and output files
+
+// intermediateFileName returns the filename for intermediate map output
+func intermediateFileName(taskID, reducePartition int) string {
+	return fmt.Sprintf("output/mr-%d-%d", taskID, reducePartition)
+}
+
+// tempIntermediateFileName returns the temporary filename for intermediate map output
+func tempIntermediateFileName(taskID, reducePartition int) string {
+	return fmt.Sprintf("output/mr-%d-%d.tmp", taskID, reducePartition)
+}
+
+// reduceOutputFileName returns the filename for final reduce output
+func reduceOutputFileName(reduceTaskID int) string {
+	return fmt.Sprintf("output/mr-out-%d", reduceTaskID)
+}
+
+// tempReduceOutputFileName returns the temporary filename for reduce output
+func tempReduceOutputFileName(reduceTaskID int) string {
+	return fmt.Sprintf("output/mr-out-%d.tmp", reduceTaskID)
+}
+
+// intermediateFilePattern returns the glob pattern for intermediate files for a reduce partition
+func intermediateFilePattern(reducePartition int) string {
+	return fmt.Sprintf("output/mr-*-%d", reducePartition)
+}
+
 func Worker(
 	mapf func(string, string) []KeyValue,
 	reducef func(string, []string) string,
@@ -85,8 +112,8 @@ func executeMapTask(task *GetTaskReply, mapf func(string, string) []KeyValue) {
 
 	// Write each partition to a file
 	for reduceTask := 0; reduceTask < task.NReduce; reduceTask++ {
-		filename := fmt.Sprintf("output/mr-%d-%d", task.TaskID, reduceTask)
-		tempfile := fmt.Sprintf("output/mr-%d-%d.tmp", task.TaskID, reduceTask)
+		filename := intermediateFileName(task.TaskID, reduceTask)
+		tempfile := tempIntermediateFileName(task.TaskID, reduceTask)
 
 		// Write to temporary file
 		tmpf, err := os.Create(tempfile)
@@ -114,7 +141,7 @@ func executeMapTask(task *GetTaskReply, mapf func(string, string) []KeyValue) {
 
 func executeReduceTask(task *GetTaskReply, reducef func(string, []string) string) {
 	// Read all intermediate files for this reduce partition
-	pattern := fmt.Sprintf("output/mr-*-%d", task.TaskID)
+	pattern := intermediateFilePattern(task.TaskID)
 	files, err := filepath.Glob(pattern)
 	if err != nil {
 		slog.Error("cannot glob files", "pattern", pattern, "error", err)
@@ -149,8 +176,8 @@ func executeReduceTask(task *GetTaskReply, reducef func(string, []string) string
 	})
 
 	// Group values by key and call reduce function
-	outputFilename := fmt.Sprintf("output/mr-out-%d", task.TaskID)
-	tempFilename := fmt.Sprintf("output/mr-out-%d.tmp", task.TaskID)
+	outputFilename := reduceOutputFileName(task.TaskID)
+	tempFilename := tempReduceOutputFileName(task.TaskID)
 
 	tmpf, err := os.Create(tempFilename)
 	if err != nil {
