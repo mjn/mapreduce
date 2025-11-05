@@ -6,10 +6,11 @@ import "strconv"
 type GetTaskArgs struct{}
 
 type GetTaskReply struct {
-	Type    TaskType
-	Input   string
-	TaskID  int
-	NReduce int
+	Type      TaskType
+	Input     string
+	TaskID    int
+	Partition int // For reduce tasks: which partition to process
+	NReduce   int
 }
 
 type FinishedTaskArgs struct {

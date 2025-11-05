@@ -141,7 +141,7 @@ func executeMapTask(task *GetTaskReply, mapf func(string, string) []KeyValue) {
 
 func executeReduceTask(task *GetTaskReply, reducef func(string, []string) string) {
 	// Read all intermediate files for this reduce partition
-	pattern := intermediateFilePattern(task.TaskID)
+	pattern := intermediateFilePattern(task.Partition)
 	files, err := filepath.Glob(pattern)
 	if err != nil {
 		slog.Error("cannot glob files", "pattern", pattern, "error", err)
@@ -176,8 +176,8 @@ func executeReduceTask(task *GetTaskReply, reducef func(string, []string) string
 	})
 
 	// Group values by key and call reduce function
-	outputFilename := reduceOutputFileName(task.TaskID)
-	tempFilename := tempReduceOutputFileName(task.TaskID)
+	outputFilename := reduceOutputFileName(task.Partition)
+	tempFilename := tempReduceOutputFileName(task.Partition)
 
 	tmpf, err := os.Create(tempFilename)
 	if err != nil {
