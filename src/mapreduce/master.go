@@ -99,35 +99,46 @@ func (m *Master) server() {
 	go http.Serve(l, nil)
 }
 
+// checkMapTaskTimeouts checks for map tasks that have been running for more than
+// the timeout duration and moves them back to pending for retry.
+// Must be called with m.mu held.
+func (m *Master) checkMapTaskTimeouts(now int64, timeout time.Duration) {
+	for task, startTime := range m.runningMapTasks {
+		elapsed := time.Duration(now - startTime)
+		if elapsed > timeout {
+			slog.Warn("long running map task being cancelled", "task", task, "elapsed", elapsed)
+			m.pendingMapTasks = append(m.pendingMapTasks, task)
+			delete(m.runningMapTasks, task)
+		}
+	}
+}
+
+// checkReduceTaskTimeouts checks for reduce tasks that have been running for more than
+// the timeout duration and moves them back to pending for retry.
+// Must be called with m.mu held.
+func (m *Master) checkReduceTaskTimeouts(now int64, timeout time.Duration) {
+	for taskID, startTime := range m.runningReduceTasks {
+		elapsed := time.Duration(now - startTime)
+		if elapsed > timeout {
+			slog.Warn("long running reduce task being cancelled", "taskID", taskID, "elapsed", elapsed)
+			m.pendingReduceTasks = append(m.pendingReduceTasks, taskID)
+			delete(m.runningReduceTasks, taskID)
+		}
+	}
+}
+
 // main/mrmaster.go calls Done() periodically to find out
 // if the entire job has finished.
 func (m *Master) Done() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	const taskTimeout = 10 * time.Second
 	now := time.Now().UnixNano()
 
-	// Check for long-running map tasks (running for more than 10 seconds)
-	for task, startTime := range m.runningMapTasks {
-		elapsed := time.Duration(now - startTime)
-		if elapsed > 10*time.Second {
-			// Move the long-running task back to pending
-			slog.Warn("long running map task being cancelled", "task", task)
-			m.pendingMapTasks = append(m.pendingMapTasks, task)
-			delete(m.runningMapTasks, task)
-		}
-	}
-
-	// Check for long-running reduce tasks (running for more than 10 seconds)
-	for taskID, startTime := range m.runningReduceTasks {
-		elapsed := time.Duration(now - startTime)
-		if elapsed > 10*time.Second {
-			// Move the long-running task back to pending
-			slog.Warn("long running reduce task being cancelled", "taskID", taskID)
-			m.pendingReduceTasks = append(m.pendingReduceTasks, taskID)
-			delete(m.runningReduceTasks, taskID)
-		}
-	}
+	// Check for and reschedule timed-out tasks
+	m.checkMapTaskTimeouts(now, taskTimeout)
+	m.checkReduceTaskTimeouts(now, taskTimeout)
 
 	// Job is done when all map and reduce tasks are complete
 	allMapsDone := len(m.pendingMapTasks) == 0 && len(m.runningMapTasks) == 0
